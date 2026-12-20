@@ -1521,27 +1521,12 @@ class SyncCoordinator {
           if (json.success && json.data) {
             const d = json.data;
             const batchWrites = [];
-            if (Array.isArray(d.orders) && d.orders.length > 0) {
-              const realOrders = d.orders.filter(o => !(o.firstName === 'Test' && o.familyName === 'Test'));
-              const processed = realOrders.map(o => ({
-                ...o,
-                is_historical: o.is_historical !== undefined ? o.is_historical : (Number(o.id) <= 170),
-                read_only: o.read_only !== undefined ? o.read_only : (Number(o.id) <= 170)
-              }));
-              batchWrites.push(idb.putBatch('orders', processed));
-            }
-            if (d.inventory && d.inventory.length > 0) batchWrites.push(idb.putBatch('inventory', d.inventory));
-            if (d.batches && d.batches.length > 0) batchWrites.push(idb.putBatch('batches', d.batches));
-            if (d.suppliers && d.suppliers.length > 0) batchWrites.push(idb.putBatch('suppliers', d.suppliers));
-            if (d.expenses && d.expenses.length > 0) batchWrites.push(idb.putBatch('expenses', d.expenses));
-            if (d.debts && d.debts.length > 0) batchWrites.push(idb.putBatch('debts', d.debts));
-            if (d.debtRepayments && d.debtRepayments.length > 0) batchWrites.push(idb.putBatch('debt_repayments', d.debtRepayments));
-            if (d.openingPosition && d.openingPosition.length > 0) batchWrites.push(idb.put('opening_position', d.openingPosition[0]));
             const stillPending = await idb.getPendingMutations();
             const pendingOrderIds = new Set();
             stillPending.forEach(m => {
               const oid = m.payload?.p_order_id ?? m.payload?.order_id ?? m.entity_id;
               if (oid !== null && oid !== undefined && [
+                'orders',
                 'order_meta',
                 'update_order_operational_meta',
                 'confirm_order_delivery',
@@ -1553,6 +1538,25 @@ class SyncCoordinator {
                 pendingOrderIds.add(String(oid));
               }
             });
+            if (Array.isArray(d.orders) && d.orders.length > 0) {
+              const realOrders = d.orders.filter(o => !(o.firstName === 'Test' && o.familyName === 'Test'));
+              const safeOrders = pendingOrderIds.size > 0
+                ? realOrders.filter(o => !pendingOrderIds.has(String(o.id)))
+                : realOrders;
+              const processed = safeOrders.map(o => ({
+                ...o,
+                is_historical: o.is_historical !== undefined ? o.is_historical : (Number(o.id) <= 170),
+                read_only: o.read_only !== undefined ? o.read_only : (Number(o.id) <= 170)
+              }));
+              if (processed.length > 0) batchWrites.push(idb.putBatch('orders', processed));
+            }
+            if (d.inventory && d.inventory.length > 0) batchWrites.push(idb.putBatch('inventory', d.inventory));
+            if (d.batches && d.batches.length > 0) batchWrites.push(idb.putBatch('batches', d.batches));
+            if (d.suppliers && d.suppliers.length > 0) batchWrites.push(idb.putBatch('suppliers', d.suppliers));
+            if (d.expenses && d.expenses.length > 0) batchWrites.push(idb.putBatch('expenses', d.expenses));
+            if (d.debts && d.debts.length > 0) batchWrites.push(idb.putBatch('debts', d.debts));
+            if (d.debtRepayments && d.debtRepayments.length > 0) batchWrites.push(idb.putBatch('debt_repayments', d.debtRepayments));
+            if (d.openingPosition && d.openingPosition.length > 0) batchWrites.push(idb.put('opening_position', d.openingPosition[0]));
             if (d.orderMeta && d.orderMeta.length > 0) {
               const safeMeta = pendingOrderIds.size > 0
                 ? d.orderMeta.filter(m => !pendingOrderIds.has(String(m.order_id)))
@@ -3600,17 +3604,18 @@ function computePackagingConsumptionMetrics() {
 }
 
 function resolveOrderItemHistoricalRefPrice(rawItem, matchedLot, order, meta) {
-  if (typeof rawItem === 'object' && rawItem !== null && Number(rawItem.price) > 0) {
+  if (typeof rawItem === 'object' && rawItem !== null && rawItem.price !== undefined && rawItem.price !== null && rawItem.price !== '' && !isNaN(rawItem.price) && Number(rawItem.price) >= 0) {
     return Number(rawItem.price);
   }
   const parsed = parseOrderItem(rawItem);
   const normTitle = normalizeText(parsed.title);
 
-  // Check recorded order-level price lock inside [ORDER_CORRECTION] / meta
+  // Check recorded order-level price lock inside [ORDER_CORRECTION] / meta (newest adjustment wins)
   if (meta && meta.notes) {
     const corrTags = parseAllJsonNoteTags(meta.notes, 'ORDER_CORRECTION');
-    for (const tag of corrTags) {
-      if (tag && tag.itemPrices && tag.itemPrices[normTitle] > 0) {
+    for (let i = corrTags.length - 1; i >= 0; i--) {
+      const tag = corrTags[i];
+      if (tag && tag.itemPrices && tag.itemPrices[normTitle] !== undefined && Number(tag.itemPrices[normTitle]) >= 0) {
         return Number(tag.itemPrices[normTitle]);
       }
     }
@@ -5015,6 +5020,11 @@ function renderOrdersTable() {
         </td>
         <td>
           <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+            ${!isHist && !['cancelled', 'rejected'].includes(status) ? `
+              <button type="button" class="btn-secondary btn-xs" onclick="openOrderEditorModal(${o.id})" title="Edit item prices, add, remove, or restore books">
+                <i class="fa-solid fa-pen-to-square"></i> Edit
+              </button>
+            ` : ''}
             ${!isHist && paymentStatus !== 'paid' && !['cancelled', 'rejected'].includes(status) ? `
               <button type="button" class="btn-secondary btn-xs btn-mark-paid" onclick="confirmOrderPaid(${o.id})" title="Mark Order #${o.id} as Paid">
                 <i class="fa-solid fa-check"></i> Paid
@@ -5156,9 +5166,21 @@ function renderPaidOrdersSection() {
         <td>${costHtml}</td>
         <td>${profitHtml}</td>
         <td>
-          <button class="btn-secondary" style="padding: 4px 10px; font-size: 0.8rem;" onclick="viewOrderDetails(${o.id})">
-            <i class="fa-regular fa-eye"></i> Manage
-          </button>
+          <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+            ${!p.isHist && !['cancelled', 'rejected'].includes(p.status) ? `
+              <button type="button" class="btn-secondary btn-xs" onclick="openOrderEditorModal(${o.id})" title="Edit book prices, add or remove items">
+                <i class="fa-solid fa-pen-to-square"></i> Edit
+              </button>
+              ${getRestorableRemovedItemsForOrder(o, p.meta).length > 0 ? `
+                <button type="button" class="btn-secondary btn-xs" style="border-color: var(--vintage-gold); color: var(--vintage-gold-dark); background: var(--vintage-gold-soft);" onclick="openOrderEditorModal(${o.id}, { focusRestore: true })" title="Add back previously removed book(s)">
+                  <i class="fa-solid fa-rotate-left"></i> Add Back
+                </button>
+              ` : ''}
+            ` : ''}
+            <button type="button" class="btn-secondary btn-xs" onclick="viewOrderDetails(${o.id})">
+              <i class="fa-regular fa-eye"></i> Manage
+            </button>
+          </div>
         </td>
       </tr>
     `;
@@ -7921,6 +7943,7 @@ window.viewOrderDetails = function(orderId) {
       ? `${order.packaging_type}${Number(order.packaging_price) > 0 ? ` (${Number(order.packaging_price).toLocaleString('fr-DZ')} DA)` : ''}`
       : 'None');
   const orderCorrections = parseAllJsonNoteTags(meta?.notes, 'ORDER_CORRECTION');
+  const restorableItems = !isHistorical ? getRestorableRemovedItemsForOrder(order, meta) : [];
   const orderPkgMeta = parseJsonNoteTag(meta?.notes, 'PKG_META') || {};
   const canCorrectLineItems = !isHistorical && !['cancelled', 'rejected'].includes(status);
 
@@ -7945,15 +7968,38 @@ window.viewOrderDetails = function(orderId) {
         </div>
       </div>
 
-      ${orderCorrections.length > 0 ? `
+      ${(orderCorrections.length > 0 || restorableItems.length > 0) ? `
         <div style="background: var(--vintage-blue-soft); border: 1px solid var(--vintage-blue-border); border-radius: 10px; padding: 10px 14px; font-size: 0.82rem;">
-          <div style="font-weight: 700; color: var(--vintage-blue); margin-bottom: 4px;">
+          <div style="font-weight: 700; color: var(--vintage-blue); margin-bottom: 6px;">
             <i class="fa-solid fa-file-pen"></i> Order Correction Audit Trail (${orderCorrections.length})
           </div>
           ${orderCorrections.map(c => {
-            const remNames = Array.isArray(c.removedItems) ? c.removedItems.map(r => `${r.title} (-${Number(r.amountDa || 0).toLocaleString('fr-DZ')} DA)`).join(', ') : '';
-            return `<div style="color: var(--text-secondary); margin-top: 3px;">• Removed: <strong>${escapeHtml(remNames)}</strong> • Total: ${Number(c.previousTotalDa || 0).toLocaleString('fr-DZ')} → <strong>${Number(c.correctedTotalDa || 0).toLocaleString('fr-DZ')} DA</strong> (${escapeHtml(c.reason || '')})</div>`;
+            const parts = [];
+            if (Array.isArray(c.removedItems) && c.removedItems.length > 0) {
+              parts.push(`Removed: <strong>${escapeHtml(c.removedItems.map(r => `${r.title} (-${Number(r.amountDa || 0).toLocaleString('fr-DZ')} DA)`).join(', '))}</strong>`);
+            }
+            if (Array.isArray(c.restoredItems) && c.restoredItems.length > 0) {
+              parts.push(`Restored: <strong>${escapeHtml(c.restoredItems.map(r => `${r.title} (+${Number(r.amountDa || 0).toLocaleString('fr-DZ')} DA)`).join(', '))}</strong>`);
+            }
+            if (Array.isArray(c.addedItems) && c.addedItems.length > 0) {
+              parts.push(`Added: <strong>${escapeHtml(c.addedItems.map(r => `${r.title} (+${Number(r.amountDa || 0).toLocaleString('fr-DZ')} DA)`).join(', '))}</strong>`);
+            }
+            if (Array.isArray(c.priceChanges) && c.priceChanges.length > 0) {
+              parts.push(`Price Edited: <strong>${escapeHtml(c.priceChanges.map(p => `${p.title} (${Number(p.prevPriceDa || 0)} → ${Number(p.newPriceDa || 0)} DA)`).join(', '))}</strong>`);
+            }
+            const desc = parts.length > 0 ? parts.join(' • ') : 'Items/Prices updated';
+            return `<div style="color: var(--text-secondary); margin-top: 3px;">• ${desc} • Total: ${Number(c.previousTotalDa || 0).toLocaleString('fr-DZ')} → <strong>${Number(c.correctedTotalDa || 0).toLocaleString('fr-DZ')} DA</strong>${c.reason ? ` (${escapeHtml(c.reason)})` : ''}</div>`;
           }).join('')}
+          ${restorableItems.length > 0 && canCorrectLineItems ? `
+            <div style="margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--vintage-blue-border); display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+              <span style="font-weight: 600; color: var(--text-primary);"><i class="fa-solid fa-rotate-left"></i> Add Removed Book(s) Back:</span>
+              ${restorableItems.map(ri => `
+                <button type="button" class="btn-secondary btn-xs" style="border-color: var(--vintage-gold); background: var(--vintage-gold-soft); color: var(--vintage-gold-dark);" onclick="restoreRemovedOrderItem(${order.id}, '${encodeURIComponent(ri.key)}')">
+                  <i class="fa-solid fa-plus"></i> Add Back "${escapeHtml(ri.title)}" (${(ri.unitPriceDa * ri.qty).toLocaleString('fr-DZ')} DA)
+                </button>
+              `).join('')}
+            </div>
+          ` : ''}
         </div>
       ` : ''}
 
@@ -7967,7 +8013,14 @@ window.viewOrderDetails = function(orderId) {
       </div>
 
       <div>
-        <h4 style="font-family: var(--font-serif); margin-bottom: 8px;">Ordered Items &amp; Lot Attribution (قائمة المنتجات والدفعة):</h4>
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px;">
+          <h4 style="font-family: var(--font-serif); margin: 0;">Ordered Items &amp; Lot Attribution (قائمة المنتجات والدفعة):</h4>
+          ${canCorrectLineItems ? `
+            <button type="button" class="btn-secondary btn-xs" onclick="openOrderEditorModal(${order.id})">
+              <i class="fa-solid fa-pen-to-square"></i> Edit Prices / Add or Remove Books
+            </button>
+          ` : ''}
+        </div>
         <div style="background: #FFFFFF; border: 1px solid var(--border-color); border-radius: 8px; padding: 12px;">
           ${rawOrderItems.length === 0 ? '<span class="text-muted">-</span>' : rawOrderItems.map((rawItm, idx) => {
             const pi = parseOrderItem(rawItm);
@@ -8241,6 +8294,773 @@ window.saveOrderItemLotAllocation = async function(orderId, itemIndex, newLotId)
   if (state.online && auth.isAuthenticated()) sync.sync();
 };
 
+function getRestorableRemovedItemsForOrder(order, meta) {
+  if (!order || !meta || !meta.notes) return [];
+  const corrTags = parseAllJsonNoteTags(meta.notes, 'ORDER_CORRECTION');
+  if (corrTags.length === 0) return [];
+
+  const currentNormTitles = new Set(
+    parseOrderItemsSafe(order).map(raw => normalizeText(parseOrderItem(raw).title)).filter(Boolean)
+  );
+  const removedMap = new Map();
+
+  for (const tag of corrTags) {
+    if (!tag || typeof tag !== 'object') continue;
+    if (Array.isArray(tag.removedItems)) {
+      for (const r of tag.removedItems) {
+        if (!r || !r.title) continue;
+        const k = normalizeText(r.title);
+        if (!k) continue;
+        const qty = Math.max(1, Number(r.qty) || 1);
+        const unitPriceDa = Number(r.unitPriceDa) > 0
+          ? Number(r.unitPriceDa)
+          : (qty > 0 && Number(r.amountDa) > 0 ? Math.round(Number(r.amountDa) / qty) : 0);
+        removedMap.set(k, {
+          key: k,
+          raw: r.raw || r.title,
+          title: r.title,
+          qty,
+          unitPriceDa,
+          amountDa: Number(r.amountDa) || Math.round(unitPriceDa * qty),
+          reason: tag.reason || '',
+          correctedAt: tag.correctedAt || ''
+        });
+      }
+    }
+    const readded = [...(tag.restoredItems || []), ...(tag.addedItems || [])];
+    for (const a of readded) {
+      if (!a || !a.title) continue;
+      const k = normalizeText(a.title);
+      if (k) removedMap.delete(k);
+    }
+  }
+
+  // Only list removed items not already present in the current order items
+  for (const curKey of currentNormTitles) {
+    removedMap.delete(curKey);
+  }
+  return Array.from(removedMap.values());
+}
+window.getRestorableRemovedItemsForOrder = getRestorableRemovedItemsForOrder;
+
+async function applyOrderItemsRevision({ orderId, nextItems, nextTotal, auditNoteText, correctionPayload }) {
+  const order = (state.orders || []).find(o => String(o.id) === String(orderId));
+  if (!order) return null;
+
+  const orderNumId = Number(orderId);
+  const isHistorical = !!(order.is_historical || orderNumId <= 170);
+  if (isHistorical) {
+    alert('Historical orders (Order #1 to #170) are archived and read-only.');
+    return null;
+  }
+
+  if (!Array.isArray(nextItems) || nextItems.length === 0) {
+    alert('Order must contain at least 1 item. To remove all items, cancel the order instead.');
+    return null;
+  }
+
+  const sanitizedTotal = Math.max(0, Math.round(Number(nextTotal) || 0));
+  const nowIso = new Date().toISOString();
+
+  order.items = nextItems;
+  order.total_price = sanitizedTotal;
+  await idb.put('orders', order);
+
+  let meta = state.orderMeta ? state.orderMeta.find(m => String(m.order_id) === String(orderId)) : null;
+  if (!meta) {
+    meta = {
+      order_id: orderNumId,
+      fulfillment_status: order.status || 'pending',
+      payment_status: order.payment_status || 'unpaid',
+      notes: auditNoteText,
+      updated_at: nowIso
+    };
+    if (!state.orderMeta) state.orderMeta = [];
+    state.orderMeta.push(meta);
+  } else {
+    meta.notes = meta.notes ? `${String(meta.notes).trim()}\n${auditNoteText}` : auditNoteText;
+    meta.updated_at = nowIso;
+  }
+  await idb.put('order_meta', meta);
+
+  // Reconcile persisted stock lot allocations when live order items change
+  if (!Array.isArray(state.orderStockAllocations)) state.orderStockAllocations = [];
+  state.orderAllocations = state.orderStockAllocations;
+  const effStatus = meta.fulfillment_status || order.status || 'pending';
+  const effPayment = meta.payment_status || order.payment_status || 'unpaid';
+  const isConfirmedOrder = effPayment === 'paid' || effStatus === 'delivered';
+  const lookups = buildAccountingLookupMaps();
+  const orderDateStr = order.created_at ? String(order.created_at).slice(0, 10) : '';
+
+  const activeOrderAllocs = state.orderStockAllocations.filter(
+    a => String(a.order_id) === String(orderId) && a.allocation_status !== 'released'
+  );
+  const usedAllocIds = new Set();
+
+  for (let idx = 0; idx < nextItems.length; idx++) {
+    const rawItm = nextItems[idx];
+    const pi = parseOrderItem(rawItm);
+    const { lots: matchedLots } = resolveMatchedLotsWithReason(pi.title, { excludePackaging: true });
+    const matchedIds = new Set(matchedLots.map(l => String(l.id)));
+
+    const matchingExisting = activeOrderAllocs.find(
+      a => !usedAllocIds.has(String(a.id)) && matchedIds.has(String(a.inventory_item_id))
+    );
+    if (matchingExisting) {
+      usedAllocIds.add(String(matchingExisting.id));
+      const newQty = Math.max(1, pi.qty || 1);
+      if (Number(matchingExisting.quantity) !== newQty) {
+        matchingExisting.quantity = newQty;
+        if (idb.db) {
+          await idb.put('order_stock_allocations', matchingExisting);
+          await idb.queueMutation('order_stock_allocations', 'upsert', matchingExisting);
+        }
+      }
+      continue;
+    }
+
+    if (isConfirmedOrder) {
+      const quickLot = findInventoryItem(pi.title);
+      const refPrice = resolveOrderItemHistoricalRefPrice(rawItm, quickLot, order, meta);
+      const attr = attributeOrderItemLot(pi, order, false, orderDateStr, refPrice, lookups, null, []);
+      if (attr && attr.lot) {
+        const lotId = String(attr.lot.id);
+        const allocId = deterministicUuid(`alloc::${orderNumId}::${idx}::${lotId}`);
+        const existingRec = state.orderStockAllocations.find(a => String(a.id) === allocId);
+        const allocRec = {
+          id: allocId,
+          order_id: orderNumId,
+          inventory_item_id: lotId,
+          quantity: Math.max(1, pi.qty || 1),
+          unit_purchase_cost_da: attr.unitCost,
+          cost_basis: attr.costBasis === 'specific_lot' ? 'specific_lot' : 'fifo',
+          allocation_status: 'confirmed',
+          created_at: existingRec?.created_at || nowIso
+        };
+        if (existingRec) Object.assign(existingRec, allocRec);
+        else state.orderStockAllocations.push(allocRec);
+        usedAllocIds.add(allocId);
+        if (idb.db) {
+          await idb.put('order_stock_allocations', allocRec);
+          await idb.queueMutation('order_stock_allocations', 'upsert', allocRec);
+        }
+      }
+    }
+  }
+
+  // Release any leftover active allocations from removed items
+  for (const oldAlloc of activeOrderAllocs) {
+    if (!usedAllocIds.has(String(oldAlloc.id))) {
+      oldAlloc.allocation_status = 'released';
+      if (idb.db) {
+        await idb.put('order_stock_allocations', oldAlloc);
+        await idb.queueMutation('order_stock_allocations', 'upsert', oldAlloc);
+      }
+    }
+  }
+
+  const corrMut = await idb.queueMutation('orders', 'correct_order', {
+    id: orderNumId,
+    order_id: orderNumId,
+    items: nextItems,
+    total_price: sanitizedTotal,
+    audit_note: auditNoteText
+  });
+
+  renderAppViews();
+  if (state.online && auth.isAuthenticated()) {
+    await sync.sync();
+    const afterMut = await idb.get('mutation_queue', corrMut.client_mutation_id);
+    if (afterMut && afterMut.status === 'local_persisted' && afterMut.last_error) {
+      alert(`Warning: Saved locally, but server sync reported: ${afterMut.last_error}`);
+    }
+  }
+  return { order, meta, correctionPayload };
+}
+
+window.openOrderEditorModal = function(orderId, opts = {}) {
+  const order = (state.orders || []).find(o => String(o.id) === String(orderId));
+  if (!order) return;
+
+  const isHistorical = !!(order.is_historical || Number(order.id) <= 170);
+  if (isHistorical) {
+    alert('Historical orders (Order #1 to #170) are archived and read-only.');
+    return;
+  }
+
+  const eff = getEffectiveOrderStatus(order);
+  if (['cancelled', 'rejected'].includes(eff.status)) {
+    alert(`Cannot edit items on a ${eff.status} order.`);
+    return;
+  }
+
+  const meta = eff.meta;
+  const rawItems = parseOrderItemsSafe(order);
+  const currentTotal = Number(order.total_price) || 0;
+  const shippingFee = eff.shippingFee || 0;
+
+  const draftItems = rawItems.map(rawItm => {
+    const pi = parseOrderItem(rawItm);
+    const matchedLot = findInventoryItem(pi.title);
+    const unitPrice = resolveOrderItemHistoricalRefPrice(rawItm, matchedLot, order, meta);
+    const isAcc = !!getWebsiteAccessoryMatch(pi.title) || pi.type === 'accessory';
+    return {
+      title: pi.title,
+      qty: Math.max(1, pi.qty || 1),
+      type: isAcc ? 'accessory' : (pi.type || 'book'),
+      unitPrice: Number.isFinite(unitPrice) ? unitPrice : 0,
+      origPrice: Number.isFinite(unitPrice) ? unitPrice : 0,
+      stockGroup: matchedLot ? (isAccessoryItem(matchedLot) ? 'ACCESSORIES' : (matchedLot.stock_group || 'NEW_STOCK')) : null
+    };
+  });
+
+  const restorable = getRestorableRemovedItemsForOrder(order, meta).map(r => ({ ...r }));
+
+  // Build deduplicated sorted catalog options (prefer available stock & latest price)
+  const catalogByKey = new Map();
+  (state.inventory || []).forEach(inv => {
+    if (!inv || !inv.title || isPackagingPaperItem(inv)) return;
+    const isAcc = isAccessoryItem(inv);
+    const grp = isAcc ? 'ACCESSORIES' : (inv.stock_group || 'NEW_STOCK');
+    const key = `${normalizeText(inv.title)}::${grp}`;
+    const avail = getInventoryAvailableQty ? getInventoryAvailableQty(inv) : (Number(inv.quantity_available) || 0);
+    const price = Number(inv.selling_price_da) || 0;
+    const prev = catalogByKey.get(key);
+    if (!prev || avail > prev.avail) {
+      catalogByKey.set(key, {
+        id: String(inv.id),
+        title: inv.title,
+        group: grp,
+        type: isAcc ? 'accessory' : 'book',
+        price,
+        avail
+      });
+    }
+  });
+  const catalogList = Array.from(catalogByKey.values()).sort((a, b) => a.title.localeCompare(b.title));
+
+  const baselineItemsSubtotal = draftItems.reduce(
+    (s, it) => s + (Math.max(1, Number(it.qty) || 1) * Math.max(0, Number(it.unitPrice) || 0)),
+    0
+  );
+
+  window._activeOrderEditor = {
+    orderId: Number(order.id),
+    shippingFee,
+    prevTotal: currentTotal,
+    baselineItemsSubtotal,
+    prevItemsSnapshot: draftItems.map(i => ({ ...i })),
+    items: draftItems,
+    restorable,
+    catalogList,
+    totalManuallyEdited: false,
+    focusRestore: !!opts.focusRestore,
+    paymentStatus: eff.paymentStatus
+  };
+
+  _renderOrderEditorModal();
+};
+
+function _computeOrderEditorAutoTotal(ed) {
+  const itemsSubtotal = ed.items.reduce(
+    (s, it) => s + (Math.max(1, Number(it.qty) || 1) * Math.max(0, Number(it.unitPrice) || 0)),
+    0
+  );
+  const delta = itemsSubtotal - (Number(ed.baselineItemsSubtotal) || 0);
+  return {
+    itemsSubtotal,
+    autoTotal: Math.max(0, Math.round((Number(ed.prevTotal) || 0) + delta))
+  };
+}
+
+function _renderOrderEditorModal() {
+  const ed = window._activeOrderEditor;
+  if (!ed) return;
+
+  const modal = document.getElementById('generic-modal');
+  const title = document.getElementById('modal-title');
+  const body = document.getElementById('modal-body');
+
+  const { itemsSubtotal, autoTotal } = _computeOrderEditorAutoTotal(ed);
+  const displayFinalTotal = ed.totalManuallyEdited && ed.customTotal !== undefined ? ed.customTotal : autoTotal;
+
+  title.textContent = `Edit Order #${ed.orderId} Items & Prices — تعديل الطلب`;
+  body.innerHTML = `
+    <form onsubmit="handleSaveOrderEditor(event)" style="display: flex; flex-direction: column; gap: 14px;">
+      ${ed.restorable.length > 0 ? `
+        <div style="background: var(--vintage-gold-soft); border: 1px solid ${ed.focusRestore ? 'var(--vintage-gold)' : 'var(--vintage-gold-border)'}; border-radius: 10px; padding: 12px 14px;">
+          <div style="font-weight: 700; font-size: 0.86rem; color: var(--vintage-gold-dark); margin-bottom: 8px;">
+            <i class="fa-solid fa-rotate-left"></i> Previously Removed Items — Click to Add Back (${ed.restorable.length})
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+            ${ed.restorable.map((ri, rIdx) => `
+              <button type="button" class="btn-secondary btn-xs" style="background: #FFFDF9; border-color: var(--vintage-gold);" onclick="addBackToOrderEditorDraft(${rIdx})">
+                <i class="fa-solid fa-plus"></i> Add Back "${escapeHtml(ri.title)}" × ${ri.qty} (${(ri.unitPriceDa * ri.qty).toLocaleString('fr-DZ')} DA)
+              </button>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      <div>
+        <div style="font-size: 0.85rem; font-weight: 700; color: var(--text-secondary); margin-bottom: 8px;">
+          Current Items in Order (${ed.items.length}) — Adjust Prices, Quantities, or Remove:
+        </div>
+        <div class="vintage-table-wrapper" style="border: 1px solid var(--border-color); border-radius: 10px;">
+          <table class="vintage-table" style="font-size: 0.84rem;">
+            <thead>
+              <tr>
+                <th>Book / Item</th>
+                <th style="width: 82px;">Qty</th>
+                <th style="width: 125px;">Unit Price (DA)</th>
+                <th style="width: 95px;">Subtotal</th>
+                <th style="width: 85px;">Action</th>
+              </tr>
+            </thead>
+            <tbody id="oe-items-tbody">
+              ${ed.items.length === 0 ? `
+                <tr><td colspan="5" style="text-align: center; color: var(--danger); padding: 16px;">No items in draft. Add a book below or restore a removed item above before saving.</td></tr>
+              ` : ed.items.map((it, idx) => {
+                const sub = Math.round((Number(it.qty) || 1) * (Number(it.unitPrice) || 0));
+                return `
+                  <tr>
+                    <td>
+                      <strong>${escapeHtml(it.title)}</strong>
+                      ${it.stockGroup ? `<div style="margin-top:2px;"><span class="badge ${it.stockGroup === 'OLD_STOCK' ? 'badge-amber' : (it.stockGroup === 'ACCESSORIES' ? 'badge-plum' : 'badge-blue')}" style="font-size:0.66rem;">${escapeHtml(it.stockGroup)}</span></div>` : ''}
+                    </td>
+                    <td>
+                      <input type="number" class="input" min="1" step="1" value="${it.qty}" style="padding: 5px 8px; font-size: 0.84rem;" oninput="updateOrderEditorDraftLine(${idx}, 'qty', this.value)" />
+                    </td>
+                    <td>
+                      <input type="number" class="input" min="0" step="10" value="${it.unitPrice}" style="padding: 5px 8px; font-size: 0.84rem;" oninput="updateOrderEditorDraftLine(${idx}, 'unitPrice', this.value)" />
+                    </td>
+                    <td><strong id="oe-line-sub-${idx}">${sub.toLocaleString('fr-DZ')} DA</strong></td>
+                    <td>
+                      <button type="button" class="btn-secondary btn-xs" style="color: var(--danger); border-color: var(--danger-border);" onclick="removeOrderEditorDraftLine(${idx})" title="Remove item from order">
+                        <i class="fa-solid fa-trash-can"></i> Remove
+                      </button>
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div style="background: var(--bg-card-subtle); border: 1px solid var(--border-color); border-radius: 10px; padding: 12px 14px;">
+        <div style="font-size: 0.84rem; font-weight: 700; color: var(--text-primary); margin-bottom: 8px;">
+          <i class="fa-solid fa-book-medical"></i> Add Book or Accessory to Order
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr; gap: 8px; margin-bottom: 8px;">
+          <input type="text" id="oe-catalog-search" class="form-control" placeholder="Search catalog by title (Arabic or English)..." oninput="filterOrderEditorCatalog(this.value)" style="padding: 7px 12px; font-size: 0.85rem;" />
+          <select id="oe-catalog-select" class="form-control" onchange="selectOrderEditorCatalogItem(this.value)" style="padding: 7px 12px; font-size: 0.85rem;">
+            <option value="">-- Choose from Inventory or enter custom item below --</option>
+            ${ed.catalogList.map((c, ci) => `
+              <option value="${ci}">${escapeHtml(c.title)} [${c.group}] — ${c.price.toLocaleString('fr-DZ')} DA (Avail: ${c.avail})</option>
+            `).join('')}
+          </select>
+        </div>
+        <div class="oe-add-grid">
+          <div>
+            <label style="font-size: 0.74rem; color: var(--text-muted);">Title</label>
+            <input type="text" id="oe-add-title" class="form-control" placeholder="Book or accessory title" style="padding: 6px 10px; font-size: 0.84rem;" />
+          </div>
+          <div>
+            <label style="font-size: 0.74rem; color: var(--text-muted);">Qty</label>
+            <input type="number" id="oe-add-qty" class="form-control" min="1" value="1" style="padding: 6px 8px; font-size: 0.84rem;" />
+          </div>
+          <div>
+            <label style="font-size: 0.74rem; color: var(--text-muted);">Unit Price (DA)</label>
+            <input type="number" id="oe-add-price" class="form-control" min="0" step="10" placeholder="0" style="padding: 6px 8px; font-size: 0.84rem;" />
+          </div>
+          <button type="button" class="btn-secondary" style="padding: 7px 12px; font-size: 0.84rem;" onclick="addCatalogItemToOrderEditorDraft()">
+            <i class="fa-solid fa-plus"></i> Add
+          </button>
+        </div>
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 10px; padding: 12px 14px;">
+        <div>
+          <div style="font-size: 0.74rem; color: var(--text-muted);">Items Subtotal</div>
+          <strong id="oe-items-subtotal" style="font-size: 1.04rem;">${Math.round(itemsSubtotal).toLocaleString('fr-DZ')} DA</strong>
+        </div>
+        <div>
+          <div style="font-size: 0.74rem; color: var(--text-muted);">Delivery Fee (Excl.)</div>
+          <strong style="font-size: 1.04rem; color: var(--text-muted);">+ ${ed.shippingFee.toLocaleString('fr-DZ')} DA</strong>
+        </div>
+        <div>
+          <label for="oe-final-total" style="font-size: 0.74rem; color: var(--text-muted); display: block;">Order Paid Total (DA) *</label>
+          <input type="number" id="oe-final-total" class="form-control" min="0" step="1" value="${displayFinalTotal}" oninput="markOrderEditorTotalManual(this.value)" style="padding: 5px 10px; font-size: 0.96rem; font-weight: 700; color: var(--vintage-blue);" required />
+        </div>
+      </div>
+
+      <div class="form-group" style="margin-bottom: 0;">
+        <label for="oe-reason">Audit Note / Reason (Optional)</label>
+        <input type="text" id="oe-reason" class="form-control" placeholder="e.g. Adjusted book price / restored unavailable item / added extra book" value="${escapeHtml(ed.reason || '')}" />
+      </div>
+
+      <div class="modal-footer" style="margin-top: 4px;">
+        <button type="button" class="btn-secondary" onclick="viewOrderDetails(${ed.orderId})">Back to Order</button>
+        <button type="submit" class="btn-primary"><i class="fa-solid fa-check"></i> Save Order Changes</button>
+      </div>
+    </form>
+  `;
+  modal.classList.add('active');
+}
+
+window.updateOrderEditorDraftLine = function(idx, field, val) {
+  const ed = window._activeOrderEditor;
+  if (!ed || !ed.items[idx]) return;
+  if (field === 'qty') {
+    ed.items[idx].qty = Math.max(1, parseInt(val, 10) || 1);
+  } else if (field === 'unitPrice') {
+    const n = parseFloat(val);
+    ed.items[idx].unitPrice = (!isNaN(n) && n >= 0) ? n : 0;
+  }
+  const sub = Math.round((ed.items[idx].qty || 1) * (ed.items[idx].unitPrice || 0));
+  const subEl = document.getElementById(`oe-line-sub-${idx}`);
+  if (subEl) subEl.textContent = `${sub.toLocaleString('fr-DZ')} DA`;
+
+  const { itemsSubtotal, autoTotal } = _computeOrderEditorAutoTotal(ed);
+  const subTotEl = document.getElementById('oe-items-subtotal');
+  if (subTotEl) subTotEl.textContent = `${Math.round(itemsSubtotal).toLocaleString('fr-DZ')} DA`;
+
+  ed.totalManuallyEdited = false;
+  const finalEl = document.getElementById('oe-final-total');
+  if (finalEl) finalEl.value = String(autoTotal);
+};
+
+window.markOrderEditorTotalManual = function(val) {
+  const ed = window._activeOrderEditor;
+  if (!ed) return;
+  const n = parseFloat(val);
+  ed.totalManuallyEdited = true;
+  ed.customTotal = (!isNaN(n) && n >= 0) ? Math.round(n) : 0;
+};
+
+window.removeOrderEditorDraftLine = function(idx) {
+  const ed = window._activeOrderEditor;
+  if (!ed || !ed.items[idx]) return;
+  const [removed] = ed.items.splice(idx, 1);
+  const key = normalizeText(removed.title);
+  if (key && !ed.restorable.some(r => r.key === key)) {
+    ed.restorable.push({
+      key,
+      raw: removed.title,
+      title: removed.title,
+      qty: removed.qty || 1,
+      unitPriceDa: Number(removed.unitPrice) || 0,
+      amountDa: Math.round((Number(removed.unitPrice) || 0) * (removed.qty || 1)),
+      reason: 'Removed during edit'
+    });
+  }
+  ed.totalManuallyEdited = false;
+  _renderOrderEditorModal();
+};
+
+window.addBackToOrderEditorDraft = function(rIdx) {
+  const ed = window._activeOrderEditor;
+  if (!ed || !ed.restorable[rIdx]) return;
+  const [ri] = ed.restorable.splice(rIdx, 1);
+  const matchedLot = findInventoryItem(ri.title);
+  const fallbackPrice = ri.unitPriceDa > 0 ? ri.unitPriceDa : (Number(matchedLot?.selling_price_da) || 0);
+  const isAcc = !!getWebsiteAccessoryMatch(ri.title) || (matchedLot && isAccessoryItem(matchedLot));
+  ed.items.push({
+    title: ri.title,
+    qty: Math.max(1, ri.qty || 1),
+    type: isAcc ? 'accessory' : 'book',
+    unitPrice: fallbackPrice,
+    origPrice: fallbackPrice,
+    stockGroup: matchedLot ? (isAcc ? 'ACCESSORIES' : (matchedLot.stock_group || 'NEW_STOCK')) : null,
+    _wasRestored: true
+  });
+  ed.totalManuallyEdited = false;
+  _renderOrderEditorModal();
+};
+
+window.filterOrderEditorCatalog = function(query) {
+  const ed = window._activeOrderEditor;
+  const sel = document.getElementById('oe-catalog-select');
+  if (!ed || !sel) return;
+  const q = normalizeText(query || '');
+  const opts = ['<option value="">-- Choose from Inventory or enter custom item below --</option>'];
+  ed.catalogList.forEach((c, ci) => {
+    if (!q || normalizeText(c.title).includes(q) || c.title.toLowerCase().includes(String(query || '').toLowerCase())) {
+      opts.push(`<option value="${ci}">${escapeHtml(c.title)} [${c.group}] — ${c.price.toLocaleString('fr-DZ')} DA (Avail: ${c.avail})</option>`);
+    }
+  });
+  sel.innerHTML = opts.join('');
+};
+
+window.selectOrderEditorCatalogItem = function(ciStr) {
+  const ed = window._activeOrderEditor;
+  if (!ed || ciStr === '') return;
+  const item = ed.catalogList[parseInt(ciStr, 10)];
+  if (!item) return;
+  const titleEl = document.getElementById('oe-add-title');
+  const priceEl = document.getElementById('oe-add-price');
+  if (titleEl) titleEl.value = item.title;
+  if (priceEl) priceEl.value = String(item.price);
+};
+
+window.addCatalogItemToOrderEditorDraft = function() {
+  const ed = window._activeOrderEditor;
+  if (!ed) return;
+  const addTitle = (document.getElementById('oe-add-title')?.value || '').trim();
+  const addQty = Math.max(1, parseInt(document.getElementById('oe-add-qty')?.value, 10) || 1);
+  const rawPrice = parseFloat(document.getElementById('oe-add-price')?.value);
+  if (!addTitle) {
+    alert('Please select a book/accessory or enter a title first.');
+    return;
+  }
+  const matchedLot = findInventoryItem(addTitle);
+  const unitPrice = (!isNaN(rawPrice) && rawPrice >= 0) ? rawPrice : (Number(matchedLot?.selling_price_da) || 0);
+  const isAcc = !!getWebsiteAccessoryMatch(addTitle) || (matchedLot && isAccessoryItem(matchedLot));
+  const key = normalizeText(addTitle);
+
+  // If this title was in restorable list, clear it from restorable since we're adding it back
+  const restIdx = ed.restorable.findIndex(r => r.key === key);
+  const wasRestored = restIdx >= 0;
+  if (wasRestored) ed.restorable.splice(restIdx, 1);
+
+  ed.items.push({
+    title: addTitle,
+    qty: addQty,
+    type: isAcc ? 'accessory' : 'book',
+    unitPrice,
+    origPrice: unitPrice,
+    stockGroup: matchedLot ? (isAcc ? 'ACCESSORIES' : (matchedLot.stock_group || 'NEW_STOCK')) : null,
+    _wasRestored: wasRestored
+  });
+  ed.totalManuallyEdited = false;
+  _renderOrderEditorModal();
+};
+
+window.handleSaveOrderEditor = async function(event) {
+  event.preventDefault();
+  try {
+    const ed = window._activeOrderEditor;
+    if (!ed) return;
+    if (ed.items.length === 0) {
+      alert('Order must contain at least 1 item. To remove all items, cancel the order instead.');
+      return;
+    }
+
+    const finalTotal = parseFloat(document.getElementById('oe-final-total')?.value);
+    if (isNaN(finalTotal) || finalTotal < 0) {
+      alert('Please enter a valid non-negative Order Total (DA).');
+      return;
+    }
+
+    const reasonInput = (document.getElementById('oe-reason')?.value || '').trim();
+    const nowIso = new Date().toISOString();
+
+    const prevMap = new Map();
+    ed.prevItemsSnapshot.forEach(it => {
+      const k = normalizeText(it.title);
+      if (!prevMap.has(k)) prevMap.set(k, []);
+      prevMap.get(k).push(it);
+    });
+
+    const nextItems = [];
+    const itemPrices = {};
+    const addedItems = [];
+    const restoredItems = [];
+    const priceChanges = [];
+
+    ed.items.forEach(it => {
+      const qty = Math.max(1, Number(it.qty) || 1);
+      const unitPrice = Math.max(0, Number(it.unitPrice) || 0);
+      const k = normalizeText(it.title);
+      if (k) itemPrices[k] = unitPrice;
+
+      nextItems.push({
+        title: it.title,
+        quantity: qty,
+        price: unitPrice,
+        ...(it.type && it.type !== 'book' ? { type: it.type } : {})
+      });
+
+      const prevQueue = prevMap.get(k);
+      if (prevQueue && prevQueue.length > 0) {
+        const prevItem = prevQueue.shift();
+        if (Math.round(prevItem.origPrice) !== Math.round(unitPrice)) {
+          priceChanges.push({
+            title: it.title,
+            qty,
+            prevPriceDa: prevItem.origPrice,
+            newPriceDa: unitPrice
+          });
+        }
+      } else if (it._wasRestored) {
+        restoredItems.push({
+          title: it.title,
+          qty,
+          unitPriceDa: unitPrice,
+          amountDa: Math.round(unitPrice * qty)
+        });
+      } else {
+        addedItems.push({
+          title: it.title,
+          qty,
+          unitPriceDa: unitPrice,
+          amountDa: Math.round(unitPrice * qty)
+        });
+      }
+    });
+
+    const removedItems = [];
+    for (const remainingList of prevMap.values()) {
+      for (const rem of remainingList) {
+        removedItems.push({
+          raw: rem.title,
+          title: rem.title,
+          qty: rem.qty || 1,
+          unitPriceDa: rem.origPrice || 0,
+          amountDa: Math.round((rem.origPrice || 0) * (rem.qty || 1))
+        });
+      }
+    }
+
+    const summaryParts = [];
+    if (priceChanges.length > 0) {
+      summaryParts.push(`Price edited (${priceChanges.map(p => `${p.title}: ${p.prevPriceDa}→${p.newPriceDa} DA`).join(', ')})`);
+    }
+    if (addedItems.length > 0) {
+      summaryParts.push(`Added (${addedItems.map(a => `${a.title} ×${a.qty}`).join(', ')})`);
+    }
+    if (restoredItems.length > 0) {
+      summaryParts.push(`Restored (${restoredItems.map(a => `${a.title} ×${a.qty}`).join(', ')})`);
+    }
+    if (removedItems.length > 0) {
+      summaryParts.push(`Removed (${removedItems.map(r => `${r.title} ×${r.qty}`).join(', ')})`);
+    }
+
+    const correctionPayload = {
+      orderId: ed.orderId,
+      action: 'edit_order',
+      removedItems,
+      addedItems,
+      restoredItems,
+      priceChanges,
+      itemPrices,
+      previousTotalDa: ed.prevTotal,
+      correctedTotalDa: Math.round(finalTotal),
+      shippingDa: ed.shippingFee,
+      correctedBookRevenueDa: Math.max(0, Math.round(finalTotal) - ed.shippingFee),
+      reason: reasonInput || (summaryParts.length > 0 ? summaryParts.join(' • ') : 'Order items & prices updated'),
+      correctedAt: nowIso
+    };
+    const auditNoteText = `Order #${ed.orderId} Edit: ${correctionPayload.reason}. Total: ${ed.prevTotal.toLocaleString('fr-DZ')} → ${Math.round(finalTotal).toLocaleString('fr-DZ')} DA. [ORDER_CORRECTION:${JSON.stringify(correctionPayload)}]`;
+
+    const saved = await applyOrderItemsRevision({
+      orderId: ed.orderId,
+      nextItems,
+      nextTotal: Math.round(finalTotal),
+      auditNoteText,
+      correctionPayload
+    });
+    if (saved) {
+      window._activeOrderEditor = null;
+      viewOrderDetails(ed.orderId);
+    }
+  } catch (err) {
+    console.error('[Order] handleSaveOrderEditor failed:', err);
+    alert(`Failed to save order changes: ${err.message || err}`);
+  }
+};
+
+window.restoreRemovedOrderItem = async function(orderId, encodedKey) {
+  try {
+    const order = (state.orders || []).find(o => String(o.id) === String(orderId));
+    if (!order) return;
+    const isHistorical = !!(order.is_historical || Number(order.id) <= 170);
+    if (isHistorical) {
+      alert('Historical orders are read-only.');
+      return;
+    }
+
+    const eff = getEffectiveOrderStatus(order);
+    const meta = eff.meta;
+    const key = decodeURIComponent(encodedKey || '');
+    const restorable = getRestorableRemovedItemsForOrder(order, meta);
+    const target = restorable.find(r => r.key === key) || restorable[0];
+    if (!target) {
+      alert('No removed book record found to restore.');
+      return;
+    }
+
+    const addTotal = Math.round((Number(target.unitPriceDa) || 0) * Math.max(1, target.qty || 1));
+    if (!confirm(`Add "${target.title} × ${target.qty}" back to Order #${orderId}${addTotal > 0 ? ` (+${addTotal.toLocaleString('fr-DZ')} DA)` : ''}?`)) {
+      return;
+    }
+
+    const rawItems = parseOrderItemsSafe(order);
+    const nextItems = [...rawItems];
+    const matchedLot = findInventoryItem(target.title);
+    const isAcc = !!getWebsiteAccessoryMatch(target.title) || (matchedLot && isAccessoryItem(matchedLot));
+    const unitPrice = target.unitPriceDa > 0 ? target.unitPriceDa : (Number(matchedLot?.selling_price_da) || 0);
+    const addedAmount = Math.round(unitPrice * Math.max(1, target.qty || 1));
+
+    nextItems.push({
+      title: target.title,
+      quantity: Math.max(1, target.qty || 1),
+      price: unitPrice,
+      ...(isAcc ? { type: 'accessory' } : {})
+    });
+
+    const currentTotal = Number(order.total_price) || 0;
+    const restoredTotal = Math.max(0, Math.round(currentTotal + addedAmount));
+    const shippingFee = eff.shippingFee || 0;
+    const nowIso = new Date().toISOString();
+
+    const itemPrices = {};
+    nextItems.forEach(rawItm => {
+      const pi = parseOrderItem(rawItm);
+      const lot = findInventoryItem(pi.title);
+      const p = resolveOrderItemHistoricalRefPrice(rawItm, lot, order, meta);
+      const k = normalizeText(pi.title);
+      if (k) itemPrices[k] = p;
+    });
+
+    const restoredObj = {
+      raw: target.raw || target.title,
+      title: target.title,
+      qty: Math.max(1, target.qty || 1),
+      unitPriceDa: unitPrice,
+      amountDa: addedAmount
+    };
+    const correctionPayload = {
+      orderId: Number(orderId),
+      action: 'restore_item',
+      removedItems: [],
+      restoredItems: [restoredObj],
+      addedItems: [],
+      itemPrices,
+      previousTotalDa: currentTotal,
+      correctedTotalDa: restoredTotal,
+      shippingDa: shippingFee,
+      correctedBookRevenueDa: Math.max(0, restoredTotal - shippingFee),
+      reason: `Restored previously removed book "${target.title}"`,
+      correctedAt: nowIso
+    };
+    const auditNoteText = `Order #${orderId} Restored: Added back "${target.title} × ${target.qty}" (+${addedAmount.toLocaleString('fr-DZ')} DA). Total: ${currentTotal.toLocaleString('fr-DZ')} → ${restoredTotal.toLocaleString('fr-DZ')} DA. [ORDER_CORRECTION:${JSON.stringify(correctionPayload)}]`;
+
+    await applyOrderItemsRevision({
+      orderId: Number(orderId),
+      nextItems,
+      nextTotal: restoredTotal,
+      auditNoteText,
+      correctionPayload
+    });
+    viewOrderDetails(orderId);
+  } catch (err) {
+    console.error('[Order] restoreRemovedOrderItem failed:', err);
+    alert(`Failed to restore book: ${err.message || err}`);
+  }
+};
+
 window.openOrderLineCorrection = function(orderId, itemIndex) {
   const order = (state.orders || []).find(o => String(o.id) === String(orderId));
   if (!order) return;
@@ -8273,12 +9093,12 @@ window.openOrderLineCorrection = function(orderId, itemIndex) {
     <form onsubmit="handleCorrectOrderLineSubmit(event, ${order.id}, ${itemIndex})">
       <div style="background: var(--warning-bg); border: 1px solid var(--warning-border); border-radius: 8px; padding: 12px; margin-bottom: 14px; font-size: 0.86rem; color: var(--warning);">
         <strong>Removing Unavailable Item:</strong> ${escapeHtml(pi.title)} (×${pi.qty || 1})<br/>
-        All other ${rawItems.length - 1} item(s) in Order #${order.id} will remain preserved and an audit trail record will be saved.
+        All other ${rawItems.length - 1} item(s) in Order #${order.id} will remain preserved and an audit trail record will be saved (you can always add it back later).
       </div>
       <div class="form-row" style="margin-bottom: 12px;">
         <div class="form-group">
           <label>Current Order Total (DA)</label>
-          <input type="text" class="form-control" readonly value="${currentTotal.toLocaleString('fr-DZ')} DA" style="background: #F8F5EE;" />
+          <input type="text" class="form-control" readonly value="${currentTotal.toLocaleString('fr-DZ')} DA" style="background: var(--bg-card-subtle);" />
         </div>
         <div class="form-group">
           <label for="corr-deduct-amount">Amount to Remove (DA) *</label>
@@ -8300,77 +9120,58 @@ window.openOrderLineCorrection = function(orderId, itemIndex) {
 
 window.handleCorrectOrderLineSubmit = async function(event, orderId, itemIndex) {
   event.preventDefault();
-  const order = (state.orders || []).find(o => String(o.id) === String(orderId));
-  if (!order) return;
+  try {
+    const order = (state.orders || []).find(o => String(o.id) === String(orderId));
+    if (!order) return;
 
-  const rawItems = parseOrderItemsSafe(order);
-  const removedRaw = rawItems[itemIndex];
-  if (removedRaw === undefined) return;
-  const pi = parseOrderItem(removedRaw);
+    const rawItems = parseOrderItemsSafe(order);
+    const removedRaw = rawItems[itemIndex];
+    if (removedRaw === undefined) return;
+    const pi = parseOrderItem(removedRaw);
 
-  const deductAmt = parseFloat(document.getElementById('corr-deduct-amount')?.value);
-  const reason = (document.getElementById('corr-reason')?.value || '').trim();
-  const currentTotal = Number(order.total_price) || 0;
-  if (isNaN(deductAmt) || deductAmt < 0 || deductAmt > currentTotal) {
-    alert('Please enter a valid deduction amount between 0 and the current order total.');
-    return;
-  }
+    const deductAmt = parseFloat(document.getElementById('corr-deduct-amount')?.value);
+    const reason = (document.getElementById('corr-reason')?.value || '').trim();
+    const currentTotal = Number(order.total_price) || 0;
+    if (isNaN(deductAmt) || deductAmt < 0 || deductAmt > currentTotal) {
+      alert('Please enter a valid deduction amount between 0 and the current order total.');
+      return;
+    }
 
-  const nextItems = rawItems.filter((_, idx) => idx !== itemIndex);
-  const correctedTotal = Math.max(0, Math.round(currentTotal - deductAmt));
-  const shippingFee = Number(order.shipping_price) || 0;
-  const nowIso = new Date().toISOString();
+    const nextItems = rawItems.filter((_, idx) => idx !== itemIndex);
+    const correctedTotal = Math.max(0, Math.round(currentTotal - deductAmt));
+    const shippingFee = Number(order.shipping_price) || 0;
+    const nowIso = new Date().toISOString();
 
-  const correctionPayload = {
-    orderId: Number(orderId),
-    removedItems: [{
-      raw: typeof removedRaw === 'string' ? removedRaw : pi.title,
-      title: pi.title,
-      qty: pi.qty || 1,
-      unitPriceDa: (pi.qty || 1) > 0 ? Math.round(deductAmt / (pi.qty || 1)) : deductAmt,
-      amountDa: deductAmt
-    }],
-    previousTotalDa: currentTotal,
-    correctedTotalDa: correctedTotal,
-    shippingDa: shippingFee,
-    correctedBookRevenueDa: Math.max(0, correctedTotal - shippingFee),
-    reason: reason || 'Item unavailable and removed from order',
-    correctedAt: nowIso
-  };
-  const auditNote = `Order #${orderId} Correction: Removed "${pi.title} × ${pi.qty || 1}" (-${deductAmt.toLocaleString('fr-DZ')} DA). Total: ${currentTotal.toLocaleString('fr-DZ')} → ${correctedTotal.toLocaleString('fr-DZ')} DA. [ORDER_CORRECTION:${JSON.stringify(correctionPayload)}]`;
-
-  order.items = nextItems;
-  order.total_price = correctedTotal;
-  await idb.put('orders', order);
-
-  let meta = state.orderMeta ? state.orderMeta.find(m => String(m.order_id) === String(orderId)) : null;
-  if (!meta) {
-    meta = {
-      order_id: Number(orderId),
-      fulfillment_status: order.status || 'pending',
-      payment_status: order.payment_status || 'unpaid',
-      notes: auditNote,
-      updated_at: nowIso
+    const correctionPayload = {
+      orderId: Number(orderId),
+      removedItems: [{
+        raw: typeof removedRaw === 'string' ? removedRaw : pi.title,
+        title: pi.title,
+        qty: pi.qty || 1,
+        unitPriceDa: (pi.qty || 1) > 0 ? Math.round(deductAmt / (pi.qty || 1)) : deductAmt,
+        amountDa: deductAmt
+      }],
+      previousTotalDa: currentTotal,
+      correctedTotalDa: correctedTotal,
+      shippingDa: shippingFee,
+      correctedBookRevenueDa: Math.max(0, correctedTotal - shippingFee),
+      reason: reason || 'Item unavailable and removed from order',
+      correctedAt: nowIso
     };
-    if (!state.orderMeta) state.orderMeta = [];
-    state.orderMeta.push(meta);
-  } else {
-    meta.notes = meta.notes ? `${String(meta.notes).trim()}\n${auditNote}` : auditNote;
-    meta.updated_at = nowIso;
+    const auditNoteText = `Order #${orderId} Correction: Removed "${pi.title} × ${pi.qty || 1}" (-${deductAmt.toLocaleString('fr-DZ')} DA). Total: ${currentTotal.toLocaleString('fr-DZ')} → ${correctedTotal.toLocaleString('fr-DZ')} DA. [ORDER_CORRECTION:${JSON.stringify(correctionPayload)}]`;
+
+    await applyOrderItemsRevision({
+      orderId: Number(orderId),
+      nextItems,
+      nextTotal: correctedTotal,
+      auditNoteText,
+      correctionPayload
+    });
+    viewOrderDetails(orderId);
+  } catch (err) {
+    console.error('[Order] handleCorrectOrderLineSubmit failed:', err);
+    alert(`Failed to apply correction: ${err.message || err}`);
   }
-  await idb.put('order_meta', meta);
-
-  await idb.queueMutation('orders', 'correct_order', {
-    id: Number(orderId),
-    order_id: Number(orderId),
-    items: nextItems,
-    total_price: correctedTotal,
-    audit_note: auditNote
-  });
-
-  renderAppViews();
-  viewOrderDetails(orderId);
-  if (state.online && auth.isAuthenticated()) sync.sync();
 };
 
 /**

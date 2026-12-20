@@ -1163,7 +1163,7 @@ html, body {
   border: 1px solid #D9C6A3;
   border-radius: var(--radius-lg);
   width: 100%;
-  max-width: 640px;
+  max-width: 720px;
   box-shadow: var(--shadow-lg);
   overflow: hidden;
   animation: modalPop 0.24s cubic-bezier(0.16, 1, 0.3, 1);
@@ -1933,6 +1933,26 @@ select.input {
     flex-wrap: nowrap;
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
+  }
+}
+
+.oe-add-grid {
+  display: grid;
+  grid-template-columns: 2fr 80px 115px auto;
+  gap: 8px;
+  align-items: end;
+}
+
+@media (max-width: 680px) {
+  .oe-add-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+  .oe-add-grid > div:first-child {
+    grid-column: 1 / -1;
+  }
+  .oe-add-grid > button {
+    grid-column: 1 / -1;
+    justify-content: center;
   }
 }
 

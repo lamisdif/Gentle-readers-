@@ -4,14 +4,14 @@
  * Provides full offline resilience for Windows laptop and iPhone Safari PWA.
  */
 
-const CACHE_NAME = 'gentle-readers-manager-v30';
+const CACHE_NAME = 'gentle-readers-manager-v31';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
   './manager.css',
-  './manager.css?v=30',
+  './manager.css?v=31',
   './manager.js',
-  './manager.js?v=30',
+  './manager.js?v=31',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png',
